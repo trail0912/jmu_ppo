@@ -1,0 +1,1 @@
+/home/s-lin/LIN/ros2_ws/build/fishbot_description/ament_cmake_core/fishbot_descriptionConfig-version.cmake
