@@ -1,9 +1,22 @@
+# ROS2 build artifacts
 build/
 install/
 log/
 logs/
-*.zip
+
+# Python
 __pycache__/
 *.pyc
+*.pyo
+
+# Archives & compressed
+*.zip
+*.tar.gz
+
+# Training outputs
 train_logs/
 ppo_tensorboard/
+
+# Generated graphviz
+*.gv
+*.pdf
