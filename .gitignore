@@ -1,0 +1,9 @@
+build/
+install/
+log/
+logs/
+*.zip
+__pycache__/
+*.pyc
+train_logs/
+ppo_tensorboard/
