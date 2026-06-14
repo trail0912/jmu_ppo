@@ -8,6 +8,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import LaserScan
 from geometry_msgs.msg import Twist, Point, PoseStamped,Quaternion, TransformStamped
 from visualization_msgs.msg import Marker, MarkerArray
+from builtin_interfaces.msg import Duration
 from std_msgs.msg import ColorRGBA, Bool
 import math
 from threading import Lock
@@ -87,6 +88,9 @@ class RobotEnv(gym.Env):
         self.step_count = 0
         self._is_terminated = False
         self._last_collision_time = 0
+        self._resetting = False  # reset 期间抑制轨迹发布
+        self._episode_count = 0  # 当前模型内的回合计数
+        self._episode_stats = []  # 每回合统计 [{event, reward, steps, goal_dist}]
         self.goal=0
         self.goal_dist=0
         self.reward=0
@@ -140,6 +144,18 @@ class RobotEnv(gym.Env):
 
 
 
+    def reset_episode_counter(self):
+        """每个新模型开始时调用，回合计数从 1 开始"""
+        self._episode_count = 0
+
+    def reset_stats(self):
+        """每个新模型开始时调用，清空回合统计"""
+        self._episode_stats = []
+
+    def get_stats(self):
+        """获取当前模型所有回合的统计"""
+        return self._episode_stats.copy()
+
     def set_goal(self, x, y):
         """设置训练目标点"""
         self.current_goal = (x, y)
@@ -176,36 +192,145 @@ class RobotEnv(gym.Env):
 
         return True
 
-    def _delete_robot_model(self):
-        """删除 Gazebo 中旧的 mini_diff_robot 模型，防止累积"""
+    def _robot_exists_in_gazebo(self):
+        """检查 Gazebo 中是否存在 mini_diff_robot 模型"""
         try:
             result = subprocess.run(
-                ['gz', 'service', '-s', '/world/default/remove',
-                 '--reqtype', 'gz.msgs.Entity',
-                 '--reptype', 'gz.msgs.Boolean',
-                 '--req', 'name: "mini_diff_robot"\ntype: MODEL',
-                 '--timeout', '5000'],
-                timeout=10.0, capture_output=True, text=True
+                ['gz', 'model', '--list'],
+                capture_output=True, text=True, timeout=3.0
             )
-            if result.returncode == 0:
-                self.node.get_logger().info("Old robot model deleted OK")
-            else:
-                self.node.get_logger().warn(
-                    f"gz service remove failed: rc={result.returncode} "
-                    f"stdout={result.stdout.strip()} stderr={result.stderr.strip()}"
+            return 'mini_diff_robot' in result.stdout
+        except Exception:
+            # 无法检查时假定存在（安全侧）
+            return True
+
+    def _delete_robot_model(self):
+        """删除 Gazebo 中旧的 mini_diff_robot 模型，并验证删除成功"""
+        for attempt in range(3):
+            try:
+                result = subprocess.run(
+                    ['gz', 'service', '-s', '/world/default/remove',
+                     '--reqtype', 'gz.msgs.Entity',
+                     '--reptype', 'gz.msgs.Boolean',
+                     '--req', 'name: "mini_diff_robot"\ntype: MODEL',
+                     '--timeout', '5000'],
+                    timeout=10.0, capture_output=True, text=True
                 )
-        except subprocess.TimeoutExpired:
-            self.node.get_logger().warn("gz service remove TIMED OUT")
-        except FileNotFoundError:
-            self.node.get_logger().warn("gz command NOT FOUND")
-        except Exception as e:
-            self.node.get_logger().warn(f"gz service remove error: {e}")
+                if result.returncode == 0:
+                    self.node.get_logger().info(
+                        f"Old robot model deleted OK (attempt {attempt+1})"
+                    )
+                else:
+                    self.node.get_logger().warn(
+                        f"gz service remove failed: rc={result.returncode} "
+                        f"stdout={result.stdout.strip()} stderr={result.stderr.strip()}"
+                    )
+            except subprocess.TimeoutExpired:
+                self.node.get_logger().warn("gz service remove TIMED OUT")
+            except FileNotFoundError:
+                self.node.get_logger().warn("gz command NOT FOUND")
+                return
+            except Exception as e:
+                self.node.get_logger().warn(f"gz service remove error: {e}")
+
+            # 等待 Gazebo 处理删除请求
+            time.sleep(1.0)
+
+            # 验证删除是否成功
+            if not self._robot_exists_in_gazebo():
+                return
+
+        # 3 次重试仍未删除
+        self.node.get_logger().error(
+            "FAILED to delete robot model after 3 attempts!"
+        )
+
+    def _cleanup_duplicate_robots(self):
+        """移除 Gazebo 中所有 mini_diff_robot 实例（处理历史上累积的重复模型）"""
+        cleanup_count = 0
+        max_iterations = 30  # 安全上限，防止无限循环
+        for _ in range(max_iterations):
+            if not self._robot_exists_in_gazebo():
+                if cleanup_count > 0:
+                    self.node.get_logger().info(
+                        f"Cleaned up {cleanup_count} duplicate robot(s)"
+                    )
+                return
+            cleanup_count += 1
+            self.node.get_logger().warn(
+                f"Removing stale robot instance #{cleanup_count}"
+            )
+            try:
+                subprocess.run(
+                    ['gz', 'service', '-s', '/world/default/remove',
+                     '--reqtype', 'gz.msgs.Entity',
+                     '--reptype', 'gz.msgs.Boolean',
+                     '--req', 'name: "mini_diff_robot"\ntype: MODEL',
+                     '--timeout', '5000'],
+                    timeout=10.0, capture_output=True, text=True
+                )
+                time.sleep(0.5)
+            except Exception:
+                break
+
+        if self._robot_exists_in_gazebo():
+            self.node.get_logger().error(
+                f"After {max_iterations} attempts, robot still exists in Gazebo!"
+            )
+
+    def _spawn_robot_with_retry(self):
+        """生成机器人，含重试机制"""
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                result = subprocess.run(
+                    self.spawn_robot_cmd,
+                    timeout=30.0,
+                    capture_output=True,
+                    text=True
+                )
+                if result.returncode == 0:
+                    # 等待 Gazebo 注册新模型
+                    time.sleep(1.0)
+                    if self._robot_exists_in_gazebo():
+                        self.node.get_logger().info(
+                            f"Robot spawned OK (attempt {attempt+1})"
+                        )
+                        return True
+                    else:
+                        self.node.get_logger().warn(
+                            f"Spawn returned OK but robot not found in model list "
+                            f"(attempt {attempt+1})"
+                        )
+                else:
+                    self.node.get_logger().warn(
+                        f"Spawn failed rc={result.returncode}: "
+                        f"stderr={result.stderr.strip()[:200]} "
+                        f"(attempt {attempt+1})"
+                    )
+            except subprocess.TimeoutExpired:
+                self.node.get_logger().warn(
+                    f"Spawn TIMED OUT (attempt {attempt+1})"
+                )
+            except Exception as e:
+                self.node.get_logger().warn(
+                    f"Spawn error: {e} (attempt {attempt+1})"
+                )
+
+            # 重试前清理可能残留的进程
+            if attempt < max_retries - 1:
+                time.sleep(2.0)
+
+        self.node.get_logger().error("FAILED to spawn robot after 3 attempts!")
+        return False
 
     def reset(self, seed=None, options=None):
         """重置环境，不依赖 Gazebo 服务"""
         super().reset(seed=seed)
 
-        # 1. 初始化步骤计数和状态
+        # 1. 回合计数 + 初始化状态
+        self._episode_count += 1
+        print(f"\n{'='*40}\n=== Episode {self._episode_count} ===\n{'='*40}")
         self.step_count = 0
         self._is_terminated = False
         self.reward = 0.0
@@ -222,9 +347,14 @@ class RobotEnv(gym.Env):
         self.vel_pub.publish(stop_twist)
         rclpy.spin_once(self.node, timeout_sec=0.1)
 
-        # 3. 删除旧机器人 + 生成新机器人（不重置世界，避免 sim time 跳变）
-        self._delete_robot_model()
-        subprocess.run(self.spawn_robot_cmd, timeout=30.0)
+        # 3. 清理所有残留机器人 + 生成新机器人（不重置世界，避免 sim time 跳变）
+        self._cleanup_duplicate_robots()
+        time.sleep(1.0)  # 等待 Gazebo 完成删除操作
+
+        if not self._spawn_robot_with_retry():
+            self.node.get_logger().error(
+                "Reset: spawn FAILED after all retries, continuing..."
+            )
 
         # 4. 强制把机器人放回原点
         self.reset_robot_pose(x=0.0, y=0.0, yaw=0.0)
@@ -236,15 +366,23 @@ class RobotEnv(gym.Env):
         stop_twist = Twist()
         self.vel_pub.publish(stop_twist)
 
-        # 7. 清除旧轨迹 marker
-        self._clear_trajectory_marker()
+        # 7. 先抑制 odom callback 的路径记录和轨迹发布
+        #    （必须在清 path 之前设 True，防止 odom 在清除间隙写入旧数据）
+        self._resetting = True
+        with self.path_lock:
+            self.robot_path = []
 
-        # 8. 等待传感器 + 里程计就绪，捕获 odom 偏移
+        # 8. 等待传感器 + 里程计就绪（此时 _resetting=True，不会发布轨迹）
         self._odom_offset_set = False
         for _ in range(30):
             rclpy.spin_once(self.node, timeout_sec=0.1)
             if np.any(self.laser_data > 0) and self._odom_offset_set:
                 break
+        self._resetting = False  # spin 结束，可以安全发布
+
+        # 确保旧 marker 的 lifetime 已到期（spin 期间不发轨迹，已过 ~3s > 1s）
+        import time as _time
+        _time.sleep(0.5)
 
         # 9. 重置机器人位姿（基于 odom 偏移后的值）
         self.robot_pose = self.initial_pose.copy()
@@ -258,26 +396,21 @@ class RobotEnv(gym.Env):
                 self.robot_pose['y'])
             ]
 
-        # 5. 设置新目标点
-        # x = random.uniform(-5, 5)
-        # y = random.uniform(-5, 5)
-        # while math.hypot(x, y) < 1.0:
-        #     x = random.uniform(-5, 5)
-        #     y = random.uniform(-5, 5)
+        # 10. 设置新目标点
         x = random.uniform(4, 5)
         y = random.uniform(1, 2)
         self.set_goal(x, y)
 
-        # 6. 更新角度相关信息
+        # 11. 更新角度相关信息
         dx = self.current_goal[0] - self.robot_pose['x']
         dy = self.current_goal[1] - self.robot_pose['y']
         self.angle_to_goal = (math.atan2(dy, dx) - self.robot_pose['yaw'] + math.pi) % (2*math.pi) - math.pi
         self.angle = self.angle_to_goal
 
-        # 8. 重置时序观测队列
+        # 12. 重置时序观测队列
         obs = self._get_obs()
 
-        # 9. 如果使用模型隐藏状态（RNN/LSTM），重置隐藏状态
+        # 13. 如果使用模型隐藏状态（RNN/LSTM），重置隐藏状态
         if hasattr(self, 'model') and hasattr(self.model, 'policy') and hasattr(self.model.policy, 'reset_hidden_state'):
             self.model.policy.reset_hidden_state(batch_size=1)
 
@@ -451,8 +584,14 @@ class RobotEnv(gym.Env):
                     reward =-40-goal_dist*3
                     self.reward+=reward
                     self._is_terminated = True
-                    #print('碰撞 '+str(self.step_count)+' '+str(self.reward)+' '+str(self.robot_pose['x'])+' '+str(self.robot_pose['y'])+' '+str(self.current_goal[0])+' '+ str(self.current_goal[1])+' '+str(goal_dist))
-                    self.log_event("collision", goal_dist)
+                    self._record_episode("collision", goal_dist)
+                    print(
+                        f"collision | step: {self.step_count} | "
+                        f"reward: {self.reward:.2f} | "
+                        f"robot: ({self.robot_pose['x']:.2f},{self.robot_pose['y']:.2f}) | "
+                        f"goal: ({self.current_goal[0]:.2f},{self.current_goal[1]:.2f}) | "
+                        f"dist: {goal_dist:.2f}"
+                    )
             terminated = True
 
         # 到达目标奖励
@@ -465,8 +604,14 @@ class RobotEnv(gym.Env):
                 reward += 50+ max(0, 150 - self.step_count) * 0.2
                 self.reward+=reward
                 self._is_terminated = True
-                #print('到达 '+str(self.step_count)+' '+str(self.reward)+' '+str(self.robot_pose['x'])+' '+str(self.robot_pose['y'])+' '+str(self.current_goal[0])+' '+ str(self.current_goal[1])+' '+str(goal_dist))
-                self.log_event("arrive", goal_dist)
+                self._record_episode("arrive", goal_dist)
+                print(
+                    f"arrive | step: {self.step_count} | "
+                    f"reward: {self.reward:.2f} | "
+                    f"robot: ({self.robot_pose['x']:.2f},{self.robot_pose['y']:.2f}) | "
+                    f"goal: ({self.current_goal[0]:.2f},{self.current_goal[1]:.2f}) | "
+                    f"dist: {goal_dist:.2f}"
+                )
             terminated = True
         elif self.step_count >= 150 and current_time - self._last_collision_time > 10.0:
             if not self._is_terminated:
@@ -476,8 +621,14 @@ class RobotEnv(gym.Env):
                 reward += -25-2*goal_dist
                 self.reward+=reward
                 self._is_terminated = True
-                #print('超时 '+str(self.step_count)+' '+str(self.reward)+' '+str(self.robot_pose['x'])+' '+str(self.robot_pose['y'])+' '+str(self.current_goal[0])+' '+ str(self.current_goal[1])+' '+str(goal_dist))
-                self.log_event("timeout", goal_dist)
+                self._record_episode("timeout", goal_dist)
+                print(
+                    f"timeout | step: {self.step_count} | "
+                    f"reward: {self.reward:.2f} | "
+                    f"robot: ({self.robot_pose['x']:.2f},{self.robot_pose['y']:.2f}) | "
+                    f"goal: ({self.current_goal[0]:.2f},{self.current_goal[1]:.2f}) | "
+                    f"dist: {goal_dist:.2f}"
+                )
             terminated = True
         else:
             terminated=False
@@ -495,7 +646,7 @@ class RobotEnv(gym.Env):
 
         self.reward+=reward
 
-        # 如果碰撞，立即停止机器人
+        # 如果终止，停止机器人
         if terminated:
             stop_twist = Twist()
             self.vel_pub.publish(stop_twist)
@@ -516,29 +667,30 @@ class RobotEnv(gym.Env):
         rclpy.shutdown()
 
     def odom_callback(self, msg):
-        # 捕获 odom 偏移（第一个 odom 消息的值作为本回合零点）
+        # odom 已就绪（用于 reset 中等待传感器）
         if not self._odom_offset_set:
-            self._odom_offset_x = msg.pose.pose.position.x
-            self._odom_offset_y = msg.pose.pose.position.y
             self._odom_offset_set = True
 
-        # 更新机器人位姿（使用 odom 偏移后的相对位置）
+        # 直接使用 raw odom 作为位姿（与 OdomTfBroadcaster 的 TF 在同一坐标系）
+        # 不再独立计算 offset，避免与 OdomTfBroadcaster 的 offset 不同步
         self.robot_pose = {
-            'x': msg.pose.pose.position.x - self._odom_offset_x,
-            'y': msg.pose.pose.position.y - self._odom_offset_y,
+            'x': msg.pose.pose.position.x,
+            'y': msg.pose.pose.position.y,
             'yaw': self._quaternion_to_yaw(msg.pose.pose.orientation)
         }
 
         # TF 由 launch 的 odom_tf_broadcaster 统一发布
 
-        # 记录路径
-        with self.path_lock:
-            self.robot_path.append((self.robot_pose['x'], self.robot_pose['y']))
-            if len(self.robot_path) > 5000:  # 限制路径长度
-                self.robot_path.pop(0)
+        # 记录路径（reset 期间不记录，避免旧轨迹数据混入）
+        if not self._resetting:
+            with self.path_lock:
+                self.robot_path.append((self.robot_pose['x'], self.robot_pose['y']))
+                if len(self.robot_path) > 5000:  # 限制路径长度
+                    self.robot_path.pop(0)
 
-        # 更新可视化
-        self._publish_visualization()
+        # 更新可视化（reset 期间不发布，让 RViz 先处理 DELETE）
+        if not self._resetting:
+            self._publish_visualization()
 
     def _quaternion_to_yaw(self, quat):
         # 四元数转偏航角
@@ -546,13 +698,17 @@ class RobotEnv(gym.Env):
         return math.atan2(2*(w*z + x*y), 1 - 2*(y*y + z*z))
 
     def _clear_trajectory_marker(self):
-        """清除 RViz 中旧的轨迹 marker"""
-        clear = Marker()
-        clear.header.frame_id = "odom"
-        clear.ns = "trajectory"
-        clear.id = 0
-        clear.action = Marker.DELETE
-        self.trajectory_pub.publish(clear)
+        """旧 marker 靠 lifetime 在 reset 期间自动过期，无需手动清除"""
+        pass
+
+    def _record_episode(self, event_type, goal_dist):
+        """记录每回合统计"""
+        self._episode_stats.append({
+            'event': event_type,
+            'reward': round(self.reward, 2),
+            'steps': self.step_count,
+            'goal_dist': round(goal_dist, 2)
+        })
 
     def _publish_visualization(self):
         if not self.robot_pose:
@@ -598,6 +754,7 @@ class RobotEnv(gym.Env):
             path_marker.type = Marker.LINE_STRIP
             path_marker.scale.x = 0.02
             path_marker.color = ColorRGBA(r=0.0, g=1.0, b=0.0, a=0.6)
+            path_marker.lifetime = Duration(sec=1, nanosec=0)  # 1秒不刷新就自动消失
 
             for x, y in self.robot_path:
                 path_marker.points.append(Point(x=x, y=y, z=0.05))
@@ -613,6 +770,7 @@ class RobotEnv(gym.Env):
             goal_marker.ns = "goal"
             goal_marker.id = 0
             goal_marker.type = Marker.SPHERE
+            goal_marker.lifetime = Duration(sec=1, nanosec=0)  # 1秒不刷新就自动消失
             goal_marker.pose.position.x = self.current_goal[0]
             goal_marker.pose.position.y = self.current_goal[1]
             goal_marker.pose.position.z = 0.1
@@ -621,29 +779,6 @@ class RobotEnv(gym.Env):
             goal_marker.scale.z = 0.3
             goal_marker.color = ColorRGBA(r=1.0, g=0.0, b=0.0, a=0.8)
             self.goal_pub.publish(goal_marker)
-
-    # 增加一个方法同时打印和写日志
-    def log_event(self, event_type, goal_dist):
-        msg = f"{event_type} | step: {self.step_count} | reward: {self.reward:.2f} | " \
-            f"robot: ({self.robot_pose['x']:.2f},{self.robot_pose['y']:.2f}) | " \
-            f"goal: ({self.current_goal[0]:.2f},{self.current_goal[1]:.2f}) | dist: {goal_dist:.2f}"
-
-        # 打印到终端
-        print(msg)
-
-        # 写入 CSV
-        with open(self.event_log_path, "a", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                event_type,
-                self.step_count,
-                self.reward,
-                self.robot_pose["x"],
-                self.robot_pose["y"],
-                self.current_goal[0],
-                self.current_goal[1],
-                goal_dist
-            ])
 
 
 class CmdVelGuard():

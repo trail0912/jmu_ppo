@@ -5,7 +5,7 @@ from stable_baselines3 import DQN
 from stable_baselines3 import SAC
 import torch
 from fishbot_application.robot_env import RobotEnv,CmdVelGuard
-# from fishbot_application.robot_env1 import RobotEnv1,CmdVelGuard1
+from fishbot_application.robot_env1 import RobotEnv1,CmdVelGuard1
 from stable_baselines3.common.policies import ActorCriticPolicy
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
 import torch.nn as nn
@@ -19,141 +19,6 @@ from stable_baselines3.common.buffers import ReplayBuffer  # 基于旧版基础�
 from stable_baselines3.common.vec_env import VecNormalize
 from stable_baselines3 import A2C
 from stable_baselines3.common.torch_layers import BaseFeaturesExtractor
-
-# def main():
-#     rclpy.init()
-
-#     # 启动守护节点
-#     guard = CmdVelGuard1()
-
-#     try:
-#         # 初始化环境
-#         env = RobotEnv1()
-#         # env.set_goal(x=5.0,y=1.5)
-#         x1 = random.uniform(4, 5)
-#         y1 = random.uniform(1, 2)
-#         env.set_goal(x=x1,y=y1)
-#         env = gym.wrappers.Autoreset(env)
-
-#         model = PPO("MlpPolicy", env, verbose=1,clip_range=0.25, ent_coef=0.1,vf_coef=0.6,learning_rate=0.0003,tensorboard_log="./ppo_tensorboard/")
-#         # model=PPO.load("PPO_robot20",env=env)
-#         # print(model.tensorboard_log)
-#         # print(model.num_timesteps)
-#         model.clip_range = lambda progress: 0.25
-#         model.ent_coef = 0.1
-#         model.vf_coef = 0.6
-#         # 2. 修改学习率调度器为固定值
-#         model.lr_schedule = ConstantSchedule(0.0003)
-#         optimizer_kwargs = model.policy.optimizer.defaults
-#         # 关键：删除原有lr，避免重复传递
-#         if 'lr' in optimizer_kwargs:
-#             del optimizer_kwargs['lr']
-#         # 3. 重新初始化优化器（应用新调度器）
-#         model.policy.optimizer = model.policy.optimizer.__class__(
-#             model.policy.parameters(),
-#             lr=model.lr_schedule(1.0),  # 1.0表示初始进度
-#             **optimizer_kwargs
-#         )
-#         model.learn(total_timesteps=10240,log_interval=1,tb_log_name="PPO_robot5")
-#         guard.printall()
-#         model.save("PPO_robot5")
-
-#     finally:
-#         # 确保资源清理
-#         env.close()
-
-
-
-    # rclpy.init()
-
-    # # 启动守护节点
-    # guard = CmdVelGuard1()
-
-    # try:
-    #     # 初始化环境
-    #     env = RobotEnv1()
-    #     env.set_goal(x=5.0,y=1.5)
-    #     env = gym.wrappers.Autoreset(env)
-
-        # model = DQN("MlpPolicy", env, verbose=1,replay_buffer_class=SimplePERBuffer,
-        #     replay_buffer_kwargs={
-        #         "alpha": 0.6,  # PER优先级权重
-        #         "beta": 0.6,   # 固定beta（简化版，无需动态调整）
-        #     },buffer_size=2000000)
-        # model = A2C(
-        #     "MlpPolicy",
-        #     env,
-        #     verbose=1,
-        #     # 1. 学习率：降至2.5e-4，进一步降低策略震荡
-        #     learning_rate=2.5e-4,
-        #     # 2. 每批样本数：增至128，提升On-Policy样本利用率（关键）
-        #     n_steps=128,
-        #     # 3. 熵系数：增至0.2，强制探索新路径，避免徘徊超时
-        #     ent_coef=0.2,
-        #     # 4. 折扣因子：0.92，更聚焦即时避障+目标接近奖励
-        #     gamma=0.92,
-        #     # 5. 价值函数权重：0.9，提升Critic评估精度，减少价值损失
-        #     vf_coef=0.9,
-        #     # 6. 梯度裁剪：1.5，防止梯度爆炸，稳定策略更新
-        #     max_grad_norm=1.5,
-        # )
-    #     model=A2C.load("A2C_robot40",env=env)
-    #     model.learn(total_timesteps=40960,log_interval=20)
-    #     guard.printall()
-    #     model.save("A2C_robot60")
-
-    # finally:
-    #     # 确保资源清理
-    #     env.close()
-
-class SimplePERBuffer(ReplayBuffer):
-    """适配旧版SB3的极简PER（无alpha/beta，无多余参数）"""
-    def __init__(
-        self,
-        buffer_size,
-        observation_space,
-        action_space,
-        device,
-        n_envs=1,
-        optimize_memory_usage=False,
-        **kwargs,  # 仅接收参数，不使用
-    ):
-        # 父类初始化：仅传它认识的基础参数（核心！）
-        super().__init__(
-            buffer_size=buffer_size,
-            observation_space=observation_space,
-            action_space=action_space,
-            device=device,
-            n_envs=n_envs,
-            optimize_memory_usage=optimize_memory_usage
-        )
-        # 仅保留优先级数组，无alpha/beta（避免参数传递错误）
-        self.priorities = np.ones((buffer_size,), dtype=np.float32)
-        self.max_priority = 10.0  # 新样本高优先级
-
-    def add(self, *args, **kwargs):
-        """新样本赋予最高优先级"""
-        super().add(*args, **kwargs)
-        self.priorities[self.pos - 1] = self.max_priority
-
-    def sample(self, batch_size, env=None, **kwargs):
-        """仅按优先级采样，返回原生结果"""
-        # 1. 计算优先级概率
-        if self.full:
-            priorities = self.priorities
-        else:
-            priorities = self.priorities[:self.pos]
-
-        probs = priorities / priorities.sum()
-
-        # 2. 按优先级采样索引
-        indices = np.random.choice(len(probs), batch_size, p=probs)
-
-        # 3. 返回原生采样结果（不修改）
-        return super()._get_samples(indices)
-
-
-
 
 class LSTMFeatureExtractor(BaseFeaturesExtractor):
     """
@@ -416,66 +281,6 @@ class LSTMPolicy(ActorCriticPolicy):
 
         return values, log_probs, entropy
 
-# class LSTMFeatureExtractor(BaseFeaturesExtractor):
-#     """
-#     【消融实验3】移除LayerNorm的LSTM特征提取器（消融输入归一化设计）
-#     仅修改此处，其余所有代码和原模型完全一致
-#     """
-#     def __init__(self, observation_space, features_dim=64):
-#         super().__init__(observation_space, features_dim)
-#         if len(observation_space.shape) == 2:
-#             self.seq_len = observation_space.shape[0]
-#             self.obs_dim = observation_space.shape[1]
-#         else:
-#             self.seq_len = 11
-#             self.obs_dim = 64
-
-#         # 消融：移除原有的LayerNorm层，完全删除归一化模块
-#         # self.lstm_input_norm = nn.LayerNorm(self.obs_dim)
-
-#         # LSTM核心层和原模型完全一致
-#         self.lstm = nn.LSTM(
-#             input_size=self.obs_dim,
-#             hidden_size=features_dim,
-#             num_layers=1,
-#             batch_first=True,
-#             dropout=0.0,
-#             bidirectional=False
-#         )
-
-#     def forward(self, observations, hidden_state=None, cell_state=None, return_hidden=False):
-#         if len(observations.shape) == 2:
-#             batch_size = observations.shape[0]
-#             observations = observations.reshape(batch_size, self.seq_len, self.obs_dim)
-#         batch_size, seq_len, _ = observations.shape
-
-#         # 设备与隐藏状态初始化和原模型完全一致
-#         device = observations.device
-#         hidden_state = torch.zeros(1, batch_size, self.features_dim, device=device)
-#         cell_state = torch.zeros(1, batch_size, self.features_dim, device=device)
-
-#         # 消融：移除归一化，原始观测直接输入LSTM
-#         # normalized_obs = self.lstm_input_norm(observations)
-#         lstm_out, (updated_hidden, updated_cell) = self.lstm(
-#             observations, (hidden_state, cell_state)
-#         )
-#         final_features = lstm_out[:, -1, :]
-
-#         # 返回值逻辑和原模型完全一致，保证接口兼容
-#         if return_hidden:
-#             return final_features, updated_hidden, updated_cell
-#         else:
-#             return final_features
-
-#     def init_hidden_state(self, batch_size=1):
-#         # 和原模型完全一致，无任何修改
-#         device = next(self.parameters()).device
-#         hidden_state = torch.zeros(1, batch_size, self.features_dim, device=device)
-#         cell_state = torch.zeros(1, batch_size, self.features_dim, device=device)
-#         return hidden_state, cell_state
-
-
-
 
 class BiLSTM_Attention(nn.Module):
     def __init__(self, input_dim, hidden_dim=64, num_heads=4):
@@ -611,7 +416,7 @@ class ConstantSchedule:
         """SB3会自动传入训练进度（0~1），此处直接返回固定值"""
         return self.value
 
-def main():
+def lstm_main():
     rclpy.init()
 
     # 启动守护节点
@@ -620,44 +425,29 @@ def main():
     try:
         # 初始化环境
         env = RobotEnv()
+        env.reset_episode_counter()
+        env.reset_stats()
+        raw_env = env  # 保存引用，用于最后取 stats
         x1 = random.uniform(4, 5)
         y1 = random.uniform(1, 2)
-        # x1 = random.uniform(3, 5)
-        # y1 = random.uniform(-4, -5)
         env.set_goal(x=x1,y=y1)
-        # env = gym.wrappers.Autoreset(env)
 
         custom_objects = {
             "LSTMPolicy": LSTMPolicy,
             "LSTMFeatureExtractor": LSTMFeatureExtractor,
             "CustomMLPExtractor": CustomMLPExtractor
         }
-        model = PPO(LSTMPolicy, env, verbose=1,clip_range=0.25, ent_coef=0.1,vf_coef=0.7,learning_rate=0.0003,tensorboard_log="./ppo_tensorboard/",device="cpu")
-        # model=PPO.load("Move_robot90",env=env,custom_objects=custom_objects,policy=LSTMPolicy,tensorboard_log="./ppo_tensorboard/")
-        # print(model.tensorboard_log)
-        # print(model.clip_range)
-        # print(model.ent_coef)
-        # print(model.vf_coef)
-        # print(model.lr_schedule)
-        # print(model._n_updates)
-        # model.clip_range = lambda progress: 0.13
-        # model.ent_coef = 0.02
-        # model.vf_coef = 0.55
-        # # 2. 修改学习率调度器为固定值
-        # model.lr_schedule = ConstantSchedule(0.0001)
+        model = PPO(LSTMPolicy, env, verbose=1,clip_range=0.25, ent_coef=0.1,vf_coef=0.7,learning_rate=0.0003,tensorboard_log="./ppo_tensorboard/",device="auto")
         model.clip_range = lambda progress: 0.25
         model.ent_coef = 0.1
         model.vf_coef = 0.7
-        # # 2. 修改学习率调度器为固定值
         model.lr_schedule = ConstantSchedule(0.0003)
         optimizer_kwargs = model.policy.optimizer.defaults
-        # 关键：删除原有lr，避免重复传递
         if 'lr' in optimizer_kwargs:
             del optimizer_kwargs['lr']
-        # 3. 重新初始化优化器（应用新调度器）
         model.policy.optimizer = model.policy.optimizer.__class__(
             model.policy.parameters(),
-            lr=model.lr_schedule(1.0),  # 1.0表示初始进度
+            lr=model.lr_schedule(1.0),
             **optimizer_kwargs
         )
         model.policy.reset_hidden_state(batch_size=1)
@@ -665,58 +455,154 @@ def main():
         model.learn(total_timesteps=61440,log_interval=1,tb_log_name="Move_robot30")
         guard.printall()
         model.save("Move_robot30")
+        return ("LSTM", raw_env.get_stats())
 
     finally:
-        # 确保资源清理
         env.close()
 
-# def main():
-#     rclpy.init()
+def bilstm_main():
+    rclpy.init()
 
-#     # 启动守护节点
-#     guard = CmdVelGuard()
+    # 启动守护节点
+    guard = CmdVelGuard()
 
-#     try:
-#         # 初始化环境
-#         env = RobotEnv()
-#         # env.set_goal(x=5.0,y=1.5)
-#         x1 = random.uniform(4, 5)
-#         y1 = random.uniform(1, 2)
-#         env.set_goal(x=x1,y=y1)
-#         env = gym.wrappers.Autoreset(env)
-#         model = PPO(
-#         BiLSTM_Timing_Policy,
-#         env,
-#         learning_rate=0.0003,
-#         clip_range=0.25,
-#         ent_coef=0.1,
-#         vf_coef=0.6,
-#         verbose=1,
-#         tensorboard_log="./ppo_tensorboard/"
-#     )
-#         # model=PPO.load("A2C_robot30",env=env)
-#         model.clip_range = lambda progress: 0.25
-#         model.ent_coef = 0.1
-#         model.vf_coef = 0.6
-#         # 2. 修改学习率调度器为固定值
-#         model.lr_schedule = ConstantSchedule(0.0003)
-#         optimizer_kwargs = model.policy.optimizer.defaults
-#         # 关键：删除原有lr，避免重复传递
-#         if 'lr' in optimizer_kwargs:
-#             del optimizer_kwargs['lr']
-#         # 3. 重新初始化优化器（应用新调度器）
-#         model.policy.optimizer = model.policy.optimizer.__class__(
-#             model.policy.parameters(),
-#             lr=model.lr_schedule(1.0),  # 1.0表示初始进度
-#             **optimizer_kwargs
-#         )
-#         model.learn(total_timesteps=10240,log_interval=1,tb_log_name="BiLSTM_robot5")
-#         guard.printall()
-#         model.save("BiLSTM_robot5")
+    try:
+        # 初始化环境
+        env = RobotEnv()
+        env.reset_episode_counter()
+        env.reset_stats()
+        raw_env = env
+        x1 = random.uniform(4, 5)
+        y1 = random.uniform(1, 2)
+        env.set_goal(x=x1,y=y1)
+        env = gym.wrappers.Autoreset(env)
 
-#     finally:
-#         # 确保资源清理
-#         env.close()
+        model = PPO(BiLSTM_Timing_Policy, env, verbose=1,clip_range=0.25, ent_coef=0.1,vf_coef=0.6,learning_rate=0.0003,tensorboard_log="./ppo_tensorboard/")
+        model.clip_range = lambda progress: 0.25
+        model.ent_coef = 0.1
+        model.vf_coef = 0.6
+        model.lr_schedule = ConstantSchedule(0.0003)
+        optimizer_kwargs = model.policy.optimizer.defaults
+        if 'lr' in optimizer_kwargs:
+            del optimizer_kwargs['lr']
+        model.policy.optimizer = model.policy.optimizer.__class__(
+            model.policy.parameters(),
+            lr=model.lr_schedule(1.0),
+            **optimizer_kwargs
+        )
+        model.learn(total_timesteps=61440,log_interval=1,tb_log_name="BiLSTM_robot5")
+        guard.printall()
+        model.save("BiLSTM_robot5")
+        return ("BiLSTM", raw_env.get_stats())
+
+    finally:
+        env.close()
+
+def ppo_main():
+    rclpy.init()
+
+    # 启动守护节点
+    guard = CmdVelGuard1()
+
+    try:
+        # 初始化环境
+        env = RobotEnv1()
+        env.reset_episode_counter()
+        env.reset_stats()
+        raw_env = env
+        x1 = random.uniform(4, 5)
+        y1 = random.uniform(1, 2)
+        env.set_goal(x=x1,y=y1)
+        env = gym.wrappers.Autoreset(env)
+
+        model = PPO("MlpPolicy", env, verbose=1,clip_range=0.25, ent_coef=0.1,vf_coef=0.6,learning_rate=0.0003,tensorboard_log="./ppo_tensorboard/")
+        model.clip_range = lambda progress: 0.25
+        model.ent_coef = 0.1
+        model.vf_coef = 0.6
+        model.lr_schedule = ConstantSchedule(0.0003)
+        optimizer_kwargs = model.policy.optimizer.defaults
+        if 'lr' in optimizer_kwargs:
+            del optimizer_kwargs['lr']
+        model.policy.optimizer = model.policy.optimizer.__class__(
+            model.policy.parameters(),
+            lr=model.lr_schedule(1.0),
+            **optimizer_kwargs
+        )
+        model.learn(total_timesteps=61440,log_interval=1,tb_log_name="PPO_robot5")
+        guard.printall()
+        model.save("PPO_robot5")
+        return ("PPO", raw_env.get_stats())
+
+    finally:
+        env.close()
+
+def _print_summary_table(all_results):
+    """打印所有模型的汇总对比表"""
+    print("\n" + "=" * 80)
+    print("TRAINING SUMMARY")
+    print("=" * 80)
+
+    header = f"{'Model':<14} {'Episodes':>9} {'Success%':>9} {'AvgReward':>10} {'AvgSteps':>9} {'AvgDist':>8}"
+    print(header)
+    print("-" * len(header))
+
+    for model_name, stats in all_results:
+        total = len(stats)
+        if total == 0:
+            print(f"{model_name:<14} {'(no data)':>50}")
+            continue
+
+        arrives = sum(1 for s in stats if s['event'] == 'arrive')
+        success_rate = arrives / total * 100
+        avg_reward = sum(s['reward'] for s in stats) / total
+        avg_steps = sum(s['steps'] for s in stats) / total
+        avg_dist = sum(s['goal_dist'] for s in stats) / total
+
+        print(f"{model_name:<14} {total:>9} {success_rate:>8.1f}% "
+              f"{avg_reward:>10.2f} {avg_steps:>9.1f} {avg_dist:>8.2f}")
+
+    print("-" * len(header))
+    print("=" * 80)
+
+
+def main():
+    """依次运行 3 个算法 + 2 个消融实验"""
+    from fishbot_application.train1 import main as ablation1
+    from fishbot_application.train2 import main as ablation2
+
+    all_results = []
+
+    print("=" * 60)
+    print("[1/5] LSTM Training")
+    print("=" * 60)
+    all_results.append(lstm_main())
+
+    print("=" * 60)
+    print("[2/5] PPO Training")
+    print("=" * 60)
+    all_results.append(ppo_main())
+
+    print("=" * 60)
+    print("[3/5] BiLSTM Training")
+    print("=" * 60)
+    all_results.append(bilstm_main())
+
+    print("=" * 60)
+    print("[4/5] Ablation Study 1")
+    print("=" * 60)
+    all_results.append(ablation1())
+
+    print("=" * 60)
+    print("[5/5] Ablation Study 2")
+    print("=" * 60)
+    all_results.append(ablation2())
+
+    print("=" * 60)
+    print("All 5 training runs completed!")
+    _print_summary_table(all_results)
+
 
 if __name__ == '__main__':
-    main()
+    lstm_main()
+    # bilstm_main()
+    # ppo_main()
